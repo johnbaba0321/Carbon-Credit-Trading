@@ -1,0 +1,288 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-insufficient-balance (err u102))
+(define-constant err-invalid-amount (err u103))
+(define-constant err-unauthorized (err u104))
+(define-constant err-already-verified (err u105))
+(define-constant err-not-verified (err u106))
+(define-constant err-expired (err u107))
+(define-constant err-invalid-price (err u108))
+
+(define-fungible-token carbon-credit)
+
+(define-map carbon-projects
+  { project-id: uint }
+  {
+    owner: principal,
+    name: (string-ascii 50),
+    location: (string-ascii 50),
+    project-type: (string-ascii 30),
+    total-credits: uint,
+    available-credits: uint,
+    price-per-credit: uint,
+    verified: bool,
+    created-at: uint
+  }
+)
+
+(define-map project-verifiers
+  { verifier: principal }
+  { authorized: bool }
+)
+
+(define-map user-portfolios
+  { user: principal }
+  {
+    total-credits: uint,
+    total-offset: uint,
+    projects-supported: uint
+  }
+)
+
+(define-map credit-transactions
+  { tx-id: uint }
+  {
+    buyer: principal,
+    seller: principal,
+    project-id: uint,
+    amount: uint,
+    price: uint,
+    timestamp: uint,
+    transaction-type: (string-ascii 20)
+  }
+)
+
+(define-data-var next-project-id uint u1)
+(define-data-var next-tx-id uint u1)
+(define-data-var platform-fee-rate uint u250)
+
+(define-public (register-project (name (string-ascii 50)) (location (string-ascii 50)) (project-type (string-ascii 30)) (total-credits uint) (price-per-credit uint))
+  (let ((project-id (var-get next-project-id)))
+    (asserts! (> total-credits u0) err-invalid-amount)
+    (asserts! (> price-per-credit u0) err-invalid-price)
+    (map-set carbon-projects
+      { project-id: project-id }
+      {
+        owner: tx-sender,
+        name: name,
+        location: location,
+        project-type: project-type,
+        total-credits: total-credits,
+        available-credits: total-credits,
+        price-per-credit: price-per-credit,
+        verified: false,
+        created-at: stacks-block-height
+      }
+    )
+    (var-set next-project-id (+ project-id u1))
+    (ok project-id)
+  )
+)
+
+(define-public (authorize-verifier (verifier principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set project-verifiers { verifier: verifier } { authorized: true })
+    (ok true)
+  )
+)
+
+(define-public (verify-project (project-id uint))
+  (let ((verifier-data (map-get? project-verifiers { verifier: tx-sender })))
+    (asserts! (is-some verifier-data) err-unauthorized)
+    (asserts! (get authorized (unwrap-panic verifier-data)) err-unauthorized)
+    (match (map-get? carbon-projects { project-id: project-id })
+      project-data
+      (begin
+        (asserts! (not (get verified project-data)) err-already-verified)
+        (map-set carbon-projects
+          { project-id: project-id }
+          (merge project-data { verified: true })
+        )
+        (try! (ft-mint? carbon-credit (get total-credits project-data) (get owner project-data)))
+        (ok true)
+      )
+      err-not-found
+    )
+  )
+)
+
+(define-public (buy-credits (project-id uint) (amount uint))
+  (match (map-get? carbon-projects { project-id: project-id })
+    project-data
+    (let (
+      (total-cost (* amount (get price-per-credit project-data)))
+      (platform-fee (/ (* total-cost (var-get platform-fee-rate)) u10000))
+      (seller-amount (- total-cost platform-fee))
+      (tx-id (var-get next-tx-id))
+    )
+      (asserts! (get verified project-data) err-not-verified)
+      (asserts! (> amount u0) err-invalid-amount)
+      (asserts! (>= (get available-credits project-data) amount) err-insufficient-balance)
+      
+      (try! (stx-transfer? total-cost tx-sender (get owner project-data)))
+      (try! (ft-transfer? carbon-credit amount (get owner project-data) tx-sender))
+      
+      (map-set carbon-projects
+        { project-id: project-id }
+        (merge project-data { available-credits: (- (get available-credits project-data) amount) })
+      )
+      
+      (map-set credit-transactions
+        { tx-id: tx-id }
+        {
+          buyer: tx-sender,
+          seller: (get owner project-data),
+          project-id: project-id,
+          amount: amount,
+          price: (get price-per-credit project-data),
+          timestamp: stacks-block-height,
+          transaction-type: "purchase"
+        }
+      )
+      
+      (update-user-portfolio tx-sender amount project-id)
+      (var-set next-tx-id (+ tx-id u1))
+      (ok tx-id)
+    )
+    err-not-found
+  )
+)
+
+(define-public (offset-credits (amount uint))
+  (let ((user-balance (ft-get-balance carbon-credit tx-sender)))
+    (asserts! (>= user-balance amount) err-insufficient-balance)
+    (asserts! (> amount u0) err-invalid-amount)
+    
+    (try! (ft-burn? carbon-credit amount tx-sender))
+    
+    (let ((tx-id (var-get next-tx-id)))
+      (map-set credit-transactions
+        { tx-id: tx-id }
+        {
+          buyer: tx-sender,
+          seller: tx-sender,
+          project-id: u0,
+          amount: amount,
+          price: u0,
+          timestamp: stacks-block-height,
+          transaction-type: "offset"
+        }
+      )
+      
+      (match (map-get? user-portfolios { user: tx-sender })
+        portfolio
+        (map-set user-portfolios
+          { user: tx-sender }
+          (merge portfolio { total-offset: (+ (get total-offset portfolio) amount) })
+        )
+        (map-set user-portfolios
+          { user: tx-sender }
+          { total-credits: u0, total-offset: amount, projects-supported: u0 }
+        )
+      )
+      
+      (var-set next-tx-id (+ tx-id u1))
+      (ok tx-id)
+    )
+  )
+)
+
+(define-public (transfer-credits (recipient principal) (amount uint))
+  (begin
+    (asserts! (> amount u0) err-invalid-amount)
+    (try! (ft-transfer? carbon-credit amount tx-sender recipient))
+    
+    (let ((tx-id (var-get next-tx-id)))
+      (map-set credit-transactions
+        { tx-id: tx-id }
+        {
+          buyer: recipient,
+          seller: tx-sender,
+          project-id: u0,
+          amount: amount,
+          price: u0,
+          timestamp: stacks-block-height,
+          transaction-type: "transfer"
+        }
+      )
+      (var-set next-tx-id (+ tx-id u1))
+      (ok tx-id)
+    )
+  )
+)
+
+(define-public (update-project-price (project-id uint) (new-price uint))
+  (match (map-get? carbon-projects { project-id: project-id })
+    project-data
+    (begin
+      (asserts! (is-eq tx-sender (get owner project-data)) err-unauthorized)
+      (asserts! (> new-price u0) err-invalid-price)
+      (map-set carbon-projects
+        { project-id: project-id }
+        (merge project-data { price-per-credit: new-price })
+      )
+      (ok true)
+    )
+    err-not-found
+  )
+)
+
+(define-private (update-user-portfolio (user principal) (credits uint) (project-id uint))
+  (match (map-get? user-portfolios { user: user })
+    portfolio
+    (map-set user-portfolios
+      { user: user }
+      {
+        total-credits: (+ (get total-credits portfolio) credits),
+        total-offset: (get total-offset portfolio),
+        projects-supported: (+ (get projects-supported portfolio) u1)
+      }
+    )
+    (map-set user-portfolios
+      { user: user }
+      { total-credits: credits, total-offset: u0, projects-supported: u1 }
+    )
+  )
+)
+
+(define-read-only (get-project (project-id uint))
+  (map-get? carbon-projects { project-id: project-id })
+)
+
+(define-read-only (get-user-portfolio (user principal))
+  (map-get? user-portfolios { user: user })
+)
+
+(define-read-only (get-transaction (tx-id uint))
+  (map-get? credit-transactions { tx-id: tx-id })
+)
+
+(define-read-only (get-credit-balance (user principal))
+  (ft-get-balance carbon-credit user)
+)
+
+(define-read-only (get-total-supply)
+  (ft-get-supply carbon-credit)
+)
+
+(define-read-only (is-verifier (verifier principal))
+  (match (map-get? project-verifiers { verifier: verifier })
+    verifier-data (get authorized verifier-data)
+    false
+  )
+)
+
+(define-read-only (get-platform-fee-rate)
+  (var-get platform-fee-rate)
+)
+
+(define-public (set-platform-fee-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= new-rate u1000) err-invalid-amount)
+    (var-set platform-fee-rate new-rate)
+    (ok true)
+  )
+)
