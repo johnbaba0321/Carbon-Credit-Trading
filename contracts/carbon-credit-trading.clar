@@ -8,6 +8,7 @@
 (define-constant err-not-verified (err u106))
 (define-constant err-expired (err u107))
 (define-constant err-invalid-price (err u108))
+(define-constant err-certificate-not-found (err u109))
 
 (define-fungible-token carbon-credit)
 
@@ -53,8 +54,23 @@
   }
 )
 
+(define-map retirement-certificates
+  { certificate-id: uint }
+  {
+    holder: principal,
+    amount: uint,
+    retired-at: uint,
+    project-id: uint,
+    project-name: (string-ascii 50),
+    project-location: (string-ascii 50),
+    certificate-hash: (buff 32),
+    valid: bool
+  }
+)
+
 (define-data-var next-project-id uint u1)
 (define-data-var next-tx-id uint u1)
+(define-data-var next-certificate-id uint u1)
 (define-data-var platform-fee-rate uint u250)
 
 (define-public (register-project (name (string-ascii 50)) (location (string-ascii 50)) (project-type (string-ascii 30)) (total-credits uint) (price-per-credit uint))
@@ -189,6 +205,71 @@
   )
 )
 
+(define-public (offset-credits-with-certificate (amount uint) (project-id uint))
+  (let (
+    (user-balance (ft-get-balance carbon-credit tx-sender))
+    (certificate-id (var-get next-certificate-id))
+  )
+    (asserts! (>= user-balance amount) err-insufficient-balance)
+    (asserts! (> amount u0) err-invalid-amount)
+    
+    (match (map-get? carbon-projects { project-id: project-id })
+      project-data
+      (let (
+        (cert-hash (keccak256 (concat (concat (unwrap-panic (to-consensus-buff? tx-sender)) (unwrap-panic (to-consensus-buff? amount))) (unwrap-panic (to-consensus-buff? stacks-block-height)))))
+      )
+        (try! (ft-burn? carbon-credit amount tx-sender))
+        
+        (map-set retirement-certificates
+          { certificate-id: certificate-id }
+          {
+            holder: tx-sender,
+            amount: amount,
+            retired-at: stacks-block-height,
+            project-id: project-id,
+            project-name: (get name project-data),
+            project-location: (get location project-data),
+            certificate-hash: cert-hash,
+            valid: true
+          }
+        )
+        
+        (let ((tx-id (var-get next-tx-id)))
+          (map-set credit-transactions
+            { tx-id: tx-id }
+            {
+              buyer: tx-sender,
+              seller: tx-sender,
+              project-id: project-id,
+              amount: amount,
+              price: u0,
+              timestamp: stacks-block-height,
+              transaction-type: "certified-offset"
+            }
+          )
+          
+          (match (map-get? user-portfolios { user: tx-sender })
+            portfolio
+            (map-set user-portfolios
+              { user: tx-sender }
+              (merge portfolio { total-offset: (+ (get total-offset portfolio) amount) })
+            )
+            (map-set user-portfolios
+              { user: tx-sender }
+              { total-credits: u0, total-offset: amount, projects-supported: u0 }
+            )
+          )
+          
+          (var-set next-tx-id (+ tx-id u1))
+          (var-set next-certificate-id (+ certificate-id u1))
+          (ok certificate-id)
+        )
+      )
+      err-not-found
+    )
+  )
+)
+
 (define-public (transfer-credits (recipient principal) (amount uint))
   (begin
     (asserts! (> amount u0) err-invalid-amount)
@@ -284,5 +365,37 @@
     (asserts! (<= new-rate u1000) err-invalid-amount)
     (var-set platform-fee-rate new-rate)
     (ok true)
+  )
+)
+
+(define-public (invalidate-certificate (certificate-id uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (match (map-get? retirement-certificates { certificate-id: certificate-id })
+      cert-data
+      (begin
+        (map-set retirement-certificates
+          { certificate-id: certificate-id }
+          (merge cert-data { valid: false })
+        )
+        (ok true)
+      )
+      err-certificate-not-found
+    )
+  )
+)
+
+(define-read-only (get-certificate (certificate-id uint))
+  (map-get? retirement-certificates { certificate-id: certificate-id })
+)
+
+(define-read-only (verify-certificate (certificate-id uint) (expected-hash (buff 32)))
+  (match (map-get? retirement-certificates { certificate-id: certificate-id })
+    cert-data
+    (and 
+      (get valid cert-data)
+      (is-eq (get certificate-hash cert-data) expected-hash)
+    )
+    false
   )
 )
