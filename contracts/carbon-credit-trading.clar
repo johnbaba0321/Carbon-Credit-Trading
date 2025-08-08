@@ -9,6 +9,9 @@
 (define-constant err-expired (err u107))
 (define-constant err-invalid-price (err u108))
 (define-constant err-certificate-not-found (err u109))
+(define-constant err-already-staked (err u110))
+(define-constant err-not-staked (err u111))
+(define-constant err-insufficient-staked (err u112))
 
 (define-fungible-token carbon-credit)
 
@@ -68,10 +71,23 @@
   }
 )
 
+(define-map staking-positions
+  { staker: principal }
+  {
+    amount-staked: uint,
+    staked-at: uint,
+    last-reward-claim: uint,
+    total-rewards-earned: uint
+  }
+)
+
 (define-data-var next-project-id uint u1)
 (define-data-var next-tx-id uint u1)
 (define-data-var next-certificate-id uint u1)
 (define-data-var platform-fee-rate uint u250)
+(define-data-var total-staked-credits uint u0)
+(define-data-var staking-reward-rate uint u500)
+(define-data-var staking-reward-pool uint u0)
 
 (define-public (register-project (name (string-ascii 50)) (location (string-ascii 50)) (project-type (string-ascii 30)) (total-credits uint) (price-per-credit uint))
   (let ((project-id (var-get next-project-id)))
@@ -139,6 +155,8 @@
       
       (try! (stx-transfer? total-cost tx-sender (get owner project-data)))
       (try! (ft-transfer? carbon-credit amount (get owner project-data) tx-sender))
+      
+      (var-set staking-reward-pool (+ (var-get staking-reward-pool) platform-fee))
       
       (map-set carbon-projects
         { project-id: project-id }
@@ -398,4 +416,130 @@
     )
     false
   )
+)
+
+(define-public (stake-credits (amount uint))
+  (let ((current-balance (ft-get-balance carbon-credit tx-sender)))
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (>= current-balance amount) err-insufficient-balance)
+    
+    (match (map-get? staking-positions { staker: tx-sender })
+      existing-position
+      (begin
+        (try! (ft-transfer? carbon-credit amount tx-sender (as-contract tx-sender)))
+        (map-set staking-positions
+          { staker: tx-sender }
+          {
+            amount-staked: (+ (get amount-staked existing-position) amount),
+            staked-at: (get staked-at existing-position),
+            last-reward-claim: (get last-reward-claim existing-position),
+            total-rewards-earned: (get total-rewards-earned existing-position)
+          }
+        )
+        (var-set total-staked-credits (+ (var-get total-staked-credits) amount))
+        (ok true)
+      )
+      (begin
+        (try! (ft-transfer? carbon-credit amount tx-sender (as-contract tx-sender)))
+        (map-set staking-positions
+          { staker: tx-sender }
+          {
+            amount-staked: amount,
+            staked-at: stacks-block-height,
+            last-reward-claim: stacks-block-height,
+            total-rewards-earned: u0
+          }
+        )
+        (var-set total-staked-credits (+ (var-get total-staked-credits) amount))
+        (ok true)
+      )
+    )
+  )
+)
+
+(define-public (unstake-credits (amount uint))
+  (match (map-get? staking-positions { staker: tx-sender })
+    position
+    (let ((staked-amount (get amount-staked position)))
+      (asserts! (> amount u0) err-invalid-amount)
+      (asserts! (>= staked-amount amount) err-insufficient-staked)
+      
+      (try! (as-contract (ft-transfer? carbon-credit amount tx-sender tx-sender)))
+      
+      (if (is-eq amount staked-amount)
+        (map-delete staking-positions { staker: tx-sender })
+        (map-set staking-positions
+          { staker: tx-sender }
+          (merge position { amount-staked: (- staked-amount amount) })
+        )
+      )
+      
+      (var-set total-staked-credits (- (var-get total-staked-credits) amount))
+      (ok true)
+    )
+    err-not-staked
+  )
+)
+
+(define-public (claim-staking-rewards)
+  (match (map-get? staking-positions { staker: tx-sender })
+    position
+    (let (
+      (blocks-since-claim (- stacks-block-height (get last-reward-claim position)))
+      (staked-amount (get amount-staked position))
+      (reward-amount (/ (* (* staked-amount blocks-since-claim) (var-get staking-reward-rate)) u1000000))
+      (available-rewards (var-get staking-reward-pool))
+    )
+      (asserts! (> reward-amount u0) err-invalid-amount)
+      (asserts! (>= available-rewards reward-amount) err-insufficient-balance)
+      
+      (try! (as-contract (stx-transfer? reward-amount tx-sender tx-sender)))
+      
+      (map-set staking-positions
+        { staker: tx-sender }
+        (merge position {
+          last-reward-claim: stacks-block-height,
+          total-rewards-earned: (+ (get total-rewards-earned position) reward-amount)
+        })
+      )
+      
+      (var-set staking-reward-pool (- available-rewards reward-amount))
+      (ok reward-amount)
+    )
+    err-not-staked
+  )
+)
+
+(define-public (set-staking-reward-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= new-rate u10000) err-invalid-amount)
+    (var-set staking-reward-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-read-only (get-staking-position (staker principal))
+  (map-get? staking-positions { staker: staker })
+)
+
+(define-read-only (calculate-pending-rewards (staker principal))
+  (match (map-get? staking-positions { staker: staker })
+    position
+    (let (
+      (blocks-since-claim (- stacks-block-height (get last-reward-claim position)))
+      (staked-amount (get amount-staked position))
+    )
+      (/ (* (* staked-amount blocks-since-claim) (var-get staking-reward-rate)) u1000000)
+    )
+    u0
+  )
+)
+
+(define-read-only (get-staking-stats)
+  {
+    total-staked: (var-get total-staked-credits),
+    reward-pool: (var-get staking-reward-pool),
+    reward-rate: (var-get staking-reward-rate)
+  }
 )
