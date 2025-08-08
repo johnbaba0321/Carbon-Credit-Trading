@@ -1,0 +1,545 @@
+(define-constant contract-owner tx-sender)
+(define-constant err-owner-only (err u100))
+(define-constant err-not-found (err u101))
+(define-constant err-insufficient-balance (err u102))
+(define-constant err-invalid-amount (err u103))
+(define-constant err-unauthorized (err u104))
+(define-constant err-already-verified (err u105))
+(define-constant err-not-verified (err u106))
+(define-constant err-expired (err u107))
+(define-constant err-invalid-price (err u108))
+(define-constant err-certificate-not-found (err u109))
+(define-constant err-already-staked (err u110))
+(define-constant err-not-staked (err u111))
+(define-constant err-insufficient-staked (err u112))
+
+(define-fungible-token carbon-credit)
+
+(define-map carbon-projects
+  { project-id: uint }
+  {
+    owner: principal,
+    name: (string-ascii 50),
+    location: (string-ascii 50),
+    project-type: (string-ascii 30),
+    total-credits: uint,
+    available-credits: uint,
+    price-per-credit: uint,
+    verified: bool,
+    created-at: uint
+  }
+)
+
+(define-map project-verifiers
+  { verifier: principal }
+  { authorized: bool }
+)
+
+(define-map user-portfolios
+  { user: principal }
+  {
+    total-credits: uint,
+    total-offset: uint,
+    projects-supported: uint
+  }
+)
+
+(define-map credit-transactions
+  { tx-id: uint }
+  {
+    buyer: principal,
+    seller: principal,
+    project-id: uint,
+    amount: uint,
+    price: uint,
+    timestamp: uint,
+    transaction-type: (string-ascii 20)
+  }
+)
+
+(define-map retirement-certificates
+  { certificate-id: uint }
+  {
+    holder: principal,
+    amount: uint,
+    retired-at: uint,
+    project-id: uint,
+    project-name: (string-ascii 50),
+    project-location: (string-ascii 50),
+    certificate-hash: (buff 32),
+    valid: bool
+  }
+)
+
+(define-map staking-positions
+  { staker: principal }
+  {
+    amount-staked: uint,
+    staked-at: uint,
+    last-reward-claim: uint,
+    total-rewards-earned: uint
+  }
+)
+
+(define-data-var next-project-id uint u1)
+(define-data-var next-tx-id uint u1)
+(define-data-var next-certificate-id uint u1)
+(define-data-var platform-fee-rate uint u250)
+(define-data-var total-staked-credits uint u0)
+(define-data-var staking-reward-rate uint u500)
+(define-data-var staking-reward-pool uint u0)
+
+(define-public (register-project (name (string-ascii 50)) (location (string-ascii 50)) (project-type (string-ascii 30)) (total-credits uint) (price-per-credit uint))
+  (let ((project-id (var-get next-project-id)))
+    (asserts! (> total-credits u0) err-invalid-amount)
+    (asserts! (> price-per-credit u0) err-invalid-price)
+    (map-set carbon-projects
+      { project-id: project-id }
+      {
+        owner: tx-sender,
+        name: name,
+        location: location,
+        project-type: project-type,
+        total-credits: total-credits,
+        available-credits: total-credits,
+        price-per-credit: price-per-credit,
+        verified: false,
+        created-at: stacks-block-height
+      }
+    )
+    (var-set next-project-id (+ project-id u1))
+    (ok project-id)
+  )
+)
+
+(define-public (authorize-verifier (verifier principal))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (map-set project-verifiers { verifier: verifier } { authorized: true })
+    (ok true)
+  )
+)
+
+(define-public (verify-project (project-id uint))
+  (let ((verifier-data (map-get? project-verifiers { verifier: tx-sender })))
+    (asserts! (is-some verifier-data) err-unauthorized)
+    (asserts! (get authorized (unwrap-panic verifier-data)) err-unauthorized)
+    (match (map-get? carbon-projects { project-id: project-id })
+      project-data
+      (begin
+        (asserts! (not (get verified project-data)) err-already-verified)
+        (map-set carbon-projects
+          { project-id: project-id }
+          (merge project-data { verified: true })
+        )
+        (try! (ft-mint? carbon-credit (get total-credits project-data) (get owner project-data)))
+        (ok true)
+      )
+      err-not-found
+    )
+  )
+)
+
+(define-public (buy-credits (project-id uint) (amount uint))
+  (match (map-get? carbon-projects { project-id: project-id })
+    project-data
+    (let (
+      (total-cost (* amount (get price-per-credit project-data)))
+      (platform-fee (/ (* total-cost (var-get platform-fee-rate)) u10000))
+      (seller-amount (- total-cost platform-fee))
+      (tx-id (var-get next-tx-id))
+    )
+      (asserts! (get verified project-data) err-not-verified)
+      (asserts! (> amount u0) err-invalid-amount)
+      (asserts! (>= (get available-credits project-data) amount) err-insufficient-balance)
+      
+      (try! (stx-transfer? total-cost tx-sender (get owner project-data)))
+      (try! (ft-transfer? carbon-credit amount (get owner project-data) tx-sender))
+      
+      (var-set staking-reward-pool (+ (var-get staking-reward-pool) platform-fee))
+      
+      (map-set carbon-projects
+        { project-id: project-id }
+        (merge project-data { available-credits: (- (get available-credits project-data) amount) })
+      )
+      
+      (map-set credit-transactions
+        { tx-id: tx-id }
+        {
+          buyer: tx-sender,
+          seller: (get owner project-data),
+          project-id: project-id,
+          amount: amount,
+          price: (get price-per-credit project-data),
+          timestamp: stacks-block-height,
+          transaction-type: "purchase"
+        }
+      )
+      
+      (update-user-portfolio tx-sender amount project-id)
+      (var-set next-tx-id (+ tx-id u1))
+      (ok tx-id)
+    )
+    err-not-found
+  )
+)
+
+(define-public (offset-credits (amount uint))
+  (let ((user-balance (ft-get-balance carbon-credit tx-sender)))
+    (asserts! (>= user-balance amount) err-insufficient-balance)
+    (asserts! (> amount u0) err-invalid-amount)
+    
+    (try! (ft-burn? carbon-credit amount tx-sender))
+    
+    (let ((tx-id (var-get next-tx-id)))
+      (map-set credit-transactions
+        { tx-id: tx-id }
+        {
+          buyer: tx-sender,
+          seller: tx-sender,
+          project-id: u0,
+          amount: amount,
+          price: u0,
+          timestamp: stacks-block-height,
+          transaction-type: "offset"
+        }
+      )
+      
+      (match (map-get? user-portfolios { user: tx-sender })
+        portfolio
+        (map-set user-portfolios
+          { user: tx-sender }
+          (merge portfolio { total-offset: (+ (get total-offset portfolio) amount) })
+        )
+        (map-set user-portfolios
+          { user: tx-sender }
+          { total-credits: u0, total-offset: amount, projects-supported: u0 }
+        )
+      )
+      
+      (var-set next-tx-id (+ tx-id u1))
+      (ok tx-id)
+    )
+  )
+)
+
+(define-public (offset-credits-with-certificate (amount uint) (project-id uint))
+  (let (
+    (user-balance (ft-get-balance carbon-credit tx-sender))
+    (certificate-id (var-get next-certificate-id))
+  )
+    (asserts! (>= user-balance amount) err-insufficient-balance)
+    (asserts! (> amount u0) err-invalid-amount)
+    
+    (match (map-get? carbon-projects { project-id: project-id })
+      project-data
+      (let (
+        (cert-hash (keccak256 (concat (concat (unwrap-panic (to-consensus-buff? tx-sender)) (unwrap-panic (to-consensus-buff? amount))) (unwrap-panic (to-consensus-buff? stacks-block-height)))))
+      )
+        (try! (ft-burn? carbon-credit amount tx-sender))
+        
+        (map-set retirement-certificates
+          { certificate-id: certificate-id }
+          {
+            holder: tx-sender,
+            amount: amount,
+            retired-at: stacks-block-height,
+            project-id: project-id,
+            project-name: (get name project-data),
+            project-location: (get location project-data),
+            certificate-hash: cert-hash,
+            valid: true
+          }
+        )
+        
+        (let ((tx-id (var-get next-tx-id)))
+          (map-set credit-transactions
+            { tx-id: tx-id }
+            {
+              buyer: tx-sender,
+              seller: tx-sender,
+              project-id: project-id,
+              amount: amount,
+              price: u0,
+              timestamp: stacks-block-height,
+              transaction-type: "certified-offset"
+            }
+          )
+          
+          (match (map-get? user-portfolios { user: tx-sender })
+            portfolio
+            (map-set user-portfolios
+              { user: tx-sender }
+              (merge portfolio { total-offset: (+ (get total-offset portfolio) amount) })
+            )
+            (map-set user-portfolios
+              { user: tx-sender }
+              { total-credits: u0, total-offset: amount, projects-supported: u0 }
+            )
+          )
+          
+          (var-set next-tx-id (+ tx-id u1))
+          (var-set next-certificate-id (+ certificate-id u1))
+          (ok certificate-id)
+        )
+      )
+      err-not-found
+    )
+  )
+)
+
+(define-public (transfer-credits (recipient principal) (amount uint))
+  (begin
+    (asserts! (> amount u0) err-invalid-amount)
+    (try! (ft-transfer? carbon-credit amount tx-sender recipient))
+    
+    (let ((tx-id (var-get next-tx-id)))
+      (map-set credit-transactions
+        { tx-id: tx-id }
+        {
+          buyer: recipient,
+          seller: tx-sender,
+          project-id: u0,
+          amount: amount,
+          price: u0,
+          timestamp: stacks-block-height,
+          transaction-type: "transfer"
+        }
+      )
+      (var-set next-tx-id (+ tx-id u1))
+      (ok tx-id)
+    )
+  )
+)
+
+(define-public (update-project-price (project-id uint) (new-price uint))
+  (match (map-get? carbon-projects { project-id: project-id })
+    project-data
+    (begin
+      (asserts! (is-eq tx-sender (get owner project-data)) err-unauthorized)
+      (asserts! (> new-price u0) err-invalid-price)
+      (map-set carbon-projects
+        { project-id: project-id }
+        (merge project-data { price-per-credit: new-price })
+      )
+      (ok true)
+    )
+    err-not-found
+  )
+)
+
+(define-private (update-user-portfolio (user principal) (credits uint) (project-id uint))
+  (match (map-get? user-portfolios { user: user })
+    portfolio
+    (map-set user-portfolios
+      { user: user }
+      {
+        total-credits: (+ (get total-credits portfolio) credits),
+        total-offset: (get total-offset portfolio),
+        projects-supported: (+ (get projects-supported portfolio) u1)
+      }
+    )
+    (map-set user-portfolios
+      { user: user }
+      { total-credits: credits, total-offset: u0, projects-supported: u1 }
+    )
+  )
+)
+
+(define-read-only (get-project (project-id uint))
+  (map-get? carbon-projects { project-id: project-id })
+)
+
+(define-read-only (get-user-portfolio (user principal))
+  (map-get? user-portfolios { user: user })
+)
+
+(define-read-only (get-transaction (tx-id uint))
+  (map-get? credit-transactions { tx-id: tx-id })
+)
+
+(define-read-only (get-credit-balance (user principal))
+  (ft-get-balance carbon-credit user)
+)
+
+(define-read-only (get-total-supply)
+  (ft-get-supply carbon-credit)
+)
+
+(define-read-only (is-verifier (verifier principal))
+  (match (map-get? project-verifiers { verifier: verifier })
+    verifier-data (get authorized verifier-data)
+    false
+  )
+)
+
+(define-read-only (get-platform-fee-rate)
+  (var-get platform-fee-rate)
+)
+
+(define-public (set-platform-fee-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= new-rate u1000) err-invalid-amount)
+    (var-set platform-fee-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-public (invalidate-certificate (certificate-id uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (match (map-get? retirement-certificates { certificate-id: certificate-id })
+      cert-data
+      (begin
+        (map-set retirement-certificates
+          { certificate-id: certificate-id }
+          (merge cert-data { valid: false })
+        )
+        (ok true)
+      )
+      err-certificate-not-found
+    )
+  )
+)
+
+(define-read-only (get-certificate (certificate-id uint))
+  (map-get? retirement-certificates { certificate-id: certificate-id })
+)
+
+(define-read-only (verify-certificate (certificate-id uint) (expected-hash (buff 32)))
+  (match (map-get? retirement-certificates { certificate-id: certificate-id })
+    cert-data
+    (and 
+      (get valid cert-data)
+      (is-eq (get certificate-hash cert-data) expected-hash)
+    )
+    false
+  )
+)
+
+(define-public (stake-credits (amount uint))
+  (let ((current-balance (ft-get-balance carbon-credit tx-sender)))
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (>= current-balance amount) err-insufficient-balance)
+    
+    (match (map-get? staking-positions { staker: tx-sender })
+      existing-position
+      (begin
+        (try! (ft-transfer? carbon-credit amount tx-sender (as-contract tx-sender)))
+        (map-set staking-positions
+          { staker: tx-sender }
+          {
+            amount-staked: (+ (get amount-staked existing-position) amount),
+            staked-at: (get staked-at existing-position),
+            last-reward-claim: (get last-reward-claim existing-position),
+            total-rewards-earned: (get total-rewards-earned existing-position)
+          }
+        )
+        (var-set total-staked-credits (+ (var-get total-staked-credits) amount))
+        (ok true)
+      )
+      (begin
+        (try! (ft-transfer? carbon-credit amount tx-sender (as-contract tx-sender)))
+        (map-set staking-positions
+          { staker: tx-sender }
+          {
+            amount-staked: amount,
+            staked-at: stacks-block-height,
+            last-reward-claim: stacks-block-height,
+            total-rewards-earned: u0
+          }
+        )
+        (var-set total-staked-credits (+ (var-get total-staked-credits) amount))
+        (ok true)
+      )
+    )
+  )
+)
+
+(define-public (unstake-credits (amount uint))
+  (match (map-get? staking-positions { staker: tx-sender })
+    position
+    (let ((staked-amount (get amount-staked position)))
+      (asserts! (> amount u0) err-invalid-amount)
+      (asserts! (>= staked-amount amount) err-insufficient-staked)
+      
+      (try! (as-contract (ft-transfer? carbon-credit amount tx-sender tx-sender)))
+      
+      (if (is-eq amount staked-amount)
+        (map-delete staking-positions { staker: tx-sender })
+        (map-set staking-positions
+          { staker: tx-sender }
+          (merge position { amount-staked: (- staked-amount amount) })
+        )
+      )
+      
+      (var-set total-staked-credits (- (var-get total-staked-credits) amount))
+      (ok true)
+    )
+    err-not-staked
+  )
+)
+
+(define-public (claim-staking-rewards)
+  (match (map-get? staking-positions { staker: tx-sender })
+    position
+    (let (
+      (blocks-since-claim (- stacks-block-height (get last-reward-claim position)))
+      (staked-amount (get amount-staked position))
+      (reward-amount (/ (* (* staked-amount blocks-since-claim) (var-get staking-reward-rate)) u1000000))
+      (available-rewards (var-get staking-reward-pool))
+    )
+      (asserts! (> reward-amount u0) err-invalid-amount)
+      (asserts! (>= available-rewards reward-amount) err-insufficient-balance)
+      
+      (try! (as-contract (stx-transfer? reward-amount tx-sender tx-sender)))
+      
+      (map-set staking-positions
+        { staker: tx-sender }
+        (merge position {
+          last-reward-claim: stacks-block-height,
+          total-rewards-earned: (+ (get total-rewards-earned position) reward-amount)
+        })
+      )
+      
+      (var-set staking-reward-pool (- available-rewards reward-amount))
+      (ok reward-amount)
+    )
+    err-not-staked
+  )
+)
+
+(define-public (set-staking-reward-rate (new-rate uint))
+  (begin
+    (asserts! (is-eq tx-sender contract-owner) err-owner-only)
+    (asserts! (<= new-rate u10000) err-invalid-amount)
+    (var-set staking-reward-rate new-rate)
+    (ok true)
+  )
+)
+
+(define-read-only (get-staking-position (staker principal))
+  (map-get? staking-positions { staker: staker })
+)
+
+(define-read-only (calculate-pending-rewards (staker principal))
+  (match (map-get? staking-positions { staker: staker })
+    position
+    (let (
+      (blocks-since-claim (- stacks-block-height (get last-reward-claim position)))
+      (staked-amount (get amount-staked position))
+    )
+      (/ (* (* staked-amount blocks-since-claim) (var-get staking-reward-rate)) u1000000)
+    )
+    u0
+  )
+)
+
+(define-read-only (get-staking-stats)
+  {
+    total-staked: (var-get total-staked-credits),
+    reward-pool: (var-get staking-reward-pool),
+    reward-rate: (var-get staking-reward-rate)
+  }
+)
