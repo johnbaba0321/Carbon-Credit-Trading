@@ -12,6 +12,10 @@
 (define-constant err-already-staked (err u110))
 (define-constant err-not-staked (err u111))
 (define-constant err-insufficient-staked (err u112))
+(define-constant err-order-not-found (err u113))
+(define-constant err-order-already-filled (err u114))
+(define-constant err-cannot-fill-own-order (err u115))
+(define-constant err-insufficient-order-amount (err u116))
 
 (define-fungible-token carbon-credit)
 
@@ -81,9 +85,24 @@
   }
 )
 
+(define-map market-orders
+  { order-id: uint }
+  {
+    creator: principal,
+    order-type: (string-ascii 4),
+    amount: uint,
+    price-per-credit: uint,
+    filled-amount: uint,
+    created-at: uint,
+    expires-at: uint,
+    active: bool
+  }
+)
+
 (define-data-var next-project-id uint u1)
 (define-data-var next-tx-id uint u1)
 (define-data-var next-certificate-id uint u1)
+(define-data-var next-order-id uint u1)
 (define-data-var platform-fee-rate uint u250)
 (define-data-var total-staked-credits uint u0)
 (define-data-var staking-reward-rate uint u500)
@@ -542,4 +561,218 @@
     reward-pool: (var-get staking-reward-pool),
     reward-rate: (var-get staking-reward-rate)
   }
+)
+
+(define-public (create-buy-order (amount uint) (price-per-credit uint) (expires-in-blocks uint))
+  (let ((order-id (var-get next-order-id)))
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (> price-per-credit u0) err-invalid-price)
+    (asserts! (> expires-in-blocks u0) err-invalid-amount)
+    
+    (let ((total-cost (* amount price-per-credit)))
+      (try! (stx-transfer? total-cost tx-sender (as-contract tx-sender)))
+      
+      (map-set market-orders
+        { order-id: order-id }
+        {
+          creator: tx-sender,
+          order-type: "buy",
+          amount: amount,
+          price-per-credit: price-per-credit,
+          filled-amount: u0,
+          created-at: stacks-block-height,
+          expires-at: (+ stacks-block-height expires-in-blocks),
+          active: true
+        }
+      )
+      
+      (var-set next-order-id (+ order-id u1))
+      (ok order-id)
+    )
+  )
+)
+
+(define-public (create-sell-order (amount uint) (price-per-credit uint) (expires-in-blocks uint))
+  (let ((order-id (var-get next-order-id)))
+    (asserts! (> amount u0) err-invalid-amount)
+    (asserts! (> price-per-credit u0) err-invalid-price)
+    (asserts! (> expires-in-blocks u0) err-invalid-amount)
+    (asserts! (>= (ft-get-balance carbon-credit tx-sender) amount) err-insufficient-balance)
+    
+    (try! (ft-transfer? carbon-credit amount tx-sender (as-contract tx-sender)))
+    
+    (map-set market-orders
+      { order-id: order-id }
+      {
+        creator: tx-sender,
+        order-type: "sell",
+        amount: amount,
+        price-per-credit: price-per-credit,
+        filled-amount: u0,
+        created-at: stacks-block-height,
+        expires-at: (+ stacks-block-height expires-in-blocks),
+        active: true
+      }
+    )
+    
+    (var-set next-order-id (+ order-id u1))
+    (ok order-id)
+  )
+)
+
+(define-public (fill-buy-order (order-id uint) (fill-amount uint))
+  (match (map-get? market-orders { order-id: order-id })
+    order-data
+    (let (
+      (remaining-amount (- (get amount order-data) (get filled-amount order-data)))
+      (total-cost (* fill-amount (get price-per-credit order-data)))
+      (platform-fee (/ (* total-cost (var-get platform-fee-rate)) u10000))
+      (seller-amount (- total-cost platform-fee))
+      (tx-id (var-get next-tx-id))
+    )
+      (asserts! (is-eq (get order-type order-data) "buy") err-unauthorized)
+      (asserts! (get active order-data) err-order-already-filled)
+      (asserts! (< stacks-block-height (get expires-at order-data)) err-expired)
+      (asserts! (not (is-eq tx-sender (get creator order-data))) err-cannot-fill-own-order)
+      (asserts! (> fill-amount u0) err-invalid-amount)
+      (asserts! (>= remaining-amount fill-amount) err-insufficient-order-amount)
+      (asserts! (>= (ft-get-balance carbon-credit tx-sender) fill-amount) err-insufficient-balance)
+      
+      (try! (ft-transfer? carbon-credit fill-amount tx-sender (get creator order-data)))
+      (try! (as-contract (stx-transfer? seller-amount tx-sender tx-sender)))
+      
+      (var-set staking-reward-pool (+ (var-get staking-reward-pool) platform-fee))
+      
+      (let ((new-filled-amount (+ (get filled-amount order-data) fill-amount)))
+        (if (is-eq new-filled-amount (get amount order-data))
+          (map-set market-orders
+            { order-id: order-id }
+            (merge order-data { filled-amount: new-filled-amount, active: false })
+          )
+          (map-set market-orders
+            { order-id: order-id }
+            (merge order-data { filled-amount: new-filled-amount })
+          )
+        )
+      )
+      
+      (map-set credit-transactions
+        { tx-id: tx-id }
+        {
+          buyer: (get creator order-data),
+          seller: tx-sender,
+          project-id: u0,
+          amount: fill-amount,
+          price: (get price-per-credit order-data),
+          timestamp: stacks-block-height,
+          transaction-type: "market-buy"
+        }
+      )
+      
+      (var-set next-tx-id (+ tx-id u1))
+      (ok tx-id)
+    )
+    err-order-not-found
+  )
+)
+
+(define-public (fill-sell-order (order-id uint) (fill-amount uint))
+  (match (map-get? market-orders { order-id: order-id })
+    order-data
+    (let (
+      (remaining-amount (- (get amount order-data) (get filled-amount order-data)))
+      (total-cost (* fill-amount (get price-per-credit order-data)))
+      (platform-fee (/ (* total-cost (var-get platform-fee-rate)) u10000))
+      (seller-amount (- total-cost platform-fee))
+      (tx-id (var-get next-tx-id))
+    )
+      (asserts! (is-eq (get order-type order-data) "sell") err-unauthorized)
+      (asserts! (get active order-data) err-order-already-filled)
+      (asserts! (< stacks-block-height (get expires-at order-data)) err-expired)
+      (asserts! (not (is-eq tx-sender (get creator order-data))) err-cannot-fill-own-order)
+      (asserts! (> fill-amount u0) err-invalid-amount)
+      (asserts! (>= remaining-amount fill-amount) err-insufficient-order-amount)
+      
+      (try! (stx-transfer? total-cost tx-sender (get creator order-data)))
+      (try! (as-contract (ft-transfer? carbon-credit fill-amount tx-sender tx-sender)))
+      
+      (var-set staking-reward-pool (+ (var-get staking-reward-pool) platform-fee))
+      
+      (let ((new-filled-amount (+ (get filled-amount order-data) fill-amount)))
+        (if (is-eq new-filled-amount (get amount order-data))
+          (map-set market-orders
+            { order-id: order-id }
+            (merge order-data { filled-amount: new-filled-amount, active: false })
+          )
+          (map-set market-orders
+            { order-id: order-id }
+            (merge order-data { filled-amount: new-filled-amount })
+          )
+        )
+      )
+      
+      (map-set credit-transactions
+        { tx-id: tx-id }
+        {
+          buyer: tx-sender,
+          seller: (get creator order-data),
+          project-id: u0,
+          amount: fill-amount,
+          price: (get price-per-credit order-data),
+          timestamp: stacks-block-height,
+          transaction-type: "market-sell"
+        }
+      )
+      
+      (var-set next-tx-id (+ tx-id u1))
+      (ok tx-id)
+    )
+    err-order-not-found
+  )
+)
+
+(define-public (cancel-order (order-id uint))
+  (match (map-get? market-orders { order-id: order-id })
+    order-data
+    (let ((remaining-amount (- (get amount order-data) (get filled-amount order-data))))
+      (asserts! (is-eq tx-sender (get creator order-data)) err-unauthorized)
+      (asserts! (get active order-data) err-order-already-filled)
+      
+      (if (is-eq (get order-type order-data) "buy")
+        (try! (as-contract (stx-transfer? (* remaining-amount (get price-per-credit order-data)) tx-sender tx-sender)))
+        (try! (as-contract (ft-transfer? carbon-credit remaining-amount tx-sender tx-sender)))
+      )
+      
+      (map-set market-orders
+        { order-id: order-id }
+        (merge order-data { active: false })
+      )
+      
+      (ok true)
+    )
+    err-order-not-found
+  )
+)
+
+(define-read-only (get-order (order-id uint))
+  (map-get? market-orders { order-id: order-id })
+)
+
+(define-read-only (get-order-remaining-amount (order-id uint))
+  (match (map-get? market-orders { order-id: order-id })
+    order-data (- (get amount order-data) (get filled-amount order-data))
+    u0
+  )
+)
+
+(define-read-only (is-order-active (order-id uint))
+  (match (map-get? market-orders { order-id: order-id })
+    order-data
+    (and
+      (get active order-data)
+      (< stacks-block-height (get expires-at order-data))
+      (> (- (get amount order-data) (get filled-amount order-data)) u0)
+    )
+    false
+  )
 )
