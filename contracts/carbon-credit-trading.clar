@@ -16,6 +16,10 @@
 (define-constant err-order-already-filled (err u114))
 (define-constant err-cannot-fill-own-order (err u115))
 (define-constant err-insufficient-order-amount (err u116))
+(define-constant err-subscription-not-found (err u117))
+(define-constant err-subscription-paused (err u118))
+(define-constant err-subscription-not-due (err u119))
+(define-constant err-invalid-interval (err u120))
 
 (define-fungible-token carbon-credit)
 
@@ -96,6 +100,20 @@
     created-at: uint,
     expires-at: uint,
     active: bool
+  }
+)
+
+(define-map recurring-subscriptions
+  { subscriber: principal }
+  {
+    amount-per-cycle: uint,
+    interval-blocks: uint,
+    last-execution: uint,
+    next-execution: uint,
+    total-executions: uint,
+    total-offset: uint,
+    active: bool,
+    auto-certificate: bool
   }
 )
 
@@ -774,5 +792,200 @@
       (> (- (get amount order-data) (get filled-amount order-data)) u0)
     )
     false
+  )
+)
+
+(define-public (create-subscription (amount-per-cycle uint) (interval-blocks uint) (auto-certificate bool))
+  (begin
+    (asserts! (> amount-per-cycle u0) err-invalid-amount)
+    (asserts! (>= interval-blocks u144) err-invalid-interval)
+    
+    (map-set recurring-subscriptions
+      { subscriber: tx-sender }
+      {
+        amount-per-cycle: amount-per-cycle,
+        interval-blocks: interval-blocks,
+        last-execution: u0,
+        next-execution: (+ stacks-block-height interval-blocks),
+        total-executions: u0,
+        total-offset: u0,
+        active: true,
+        auto-certificate: auto-certificate
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (execute-subscription (subscriber principal))
+  (match (map-get? recurring-subscriptions { subscriber: subscriber })
+    subscription
+    (let (
+      (amount (get amount-per-cycle subscription))
+      (user-balance (ft-get-balance carbon-credit subscriber))
+    )
+      (asserts! (get active subscription) err-subscription-paused)
+      (asserts! (>= stacks-block-height (get next-execution subscription)) err-subscription-not-due)
+      (asserts! (>= user-balance amount) err-insufficient-balance)
+      
+      (if (get auto-certificate subscription)
+        (begin
+          (try! (ft-burn? carbon-credit amount subscriber))
+          
+          (let (
+            (certificate-id (var-get next-certificate-id))
+            (cert-hash (keccak256 (concat (concat (unwrap-panic (to-consensus-buff? subscriber)) (unwrap-panic (to-consensus-buff? amount))) (unwrap-panic (to-consensus-buff? stacks-block-height)))))
+          )
+            (map-set retirement-certificates
+              { certificate-id: certificate-id }
+              {
+                holder: subscriber,
+                amount: amount,
+                retired-at: stacks-block-height,
+                project-id: u0,
+                project-name: "Subscription Offset",
+                project-location: "Auto-Generated",
+                certificate-hash: cert-hash,
+                valid: true
+              }
+            )
+            (var-set next-certificate-id (+ certificate-id u1))
+          )
+        )
+        (try! (ft-burn? carbon-credit amount subscriber))
+      )
+      
+      (let ((tx-id (var-get next-tx-id)))
+        (map-set credit-transactions
+          { tx-id: tx-id }
+          {
+            buyer: subscriber,
+            seller: subscriber,
+            project-id: u0,
+            amount: amount,
+            price: u0,
+            timestamp: stacks-block-height,
+            transaction-type: "subscription"
+          }
+        )
+        (var-set next-tx-id (+ tx-id u1))
+      )
+      
+      (match (map-get? user-portfolios { user: subscriber })
+        portfolio
+        (map-set user-portfolios
+          { user: subscriber }
+          (merge portfolio { total-offset: (+ (get total-offset portfolio) amount) })
+        )
+        (map-set user-portfolios
+          { user: subscriber }
+          { total-credits: u0, total-offset: amount, projects-supported: u0 }
+        )
+      )
+      
+      (map-set recurring-subscriptions
+        { subscriber: subscriber }
+        (merge subscription {
+          last-execution: stacks-block-height,
+          next-execution: (+ stacks-block-height (get interval-blocks subscription)),
+          total-executions: (+ (get total-executions subscription) u1),
+          total-offset: (+ (get total-offset subscription) amount)
+        })
+      )
+      
+      (ok true)
+    )
+    err-subscription-not-found
+  )
+)
+
+(define-public (update-subscription (amount-per-cycle uint) (interval-blocks uint) (auto-certificate bool))
+  (match (map-get? recurring-subscriptions { subscriber: tx-sender })
+    subscription
+    (begin
+      (asserts! (> amount-per-cycle u0) err-invalid-amount)
+      (asserts! (>= interval-blocks u144) err-invalid-interval)
+      
+      (map-set recurring-subscriptions
+        { subscriber: tx-sender }
+        (merge subscription {
+          amount-per-cycle: amount-per-cycle,
+          interval-blocks: interval-blocks,
+          auto-certificate: auto-certificate
+        })
+      )
+      
+      (ok true)
+    )
+    err-subscription-not-found
+  )
+)
+
+(define-public (pause-subscription)
+  (match (map-get? recurring-subscriptions { subscriber: tx-sender })
+    subscription
+    (begin
+      (map-set recurring-subscriptions
+        { subscriber: tx-sender }
+        (merge subscription { active: false })
+      )
+      (ok true)
+    )
+    err-subscription-not-found
+  )
+)
+
+(define-public (resume-subscription)
+  (match (map-get? recurring-subscriptions { subscriber: tx-sender })
+    subscription
+    (begin
+      (map-set recurring-subscriptions
+        { subscriber: tx-sender }
+        (merge subscription {
+          active: true,
+          next-execution: (+ stacks-block-height (get interval-blocks subscription))
+        })
+      )
+      (ok true)
+    )
+    err-subscription-not-found
+  )
+)
+
+(define-public (cancel-subscription)
+  (match (map-get? recurring-subscriptions { subscriber: tx-sender })
+    subscription
+    (begin
+      (map-delete recurring-subscriptions { subscriber: tx-sender })
+      (ok true)
+    )
+    err-subscription-not-found
+  )
+)
+
+(define-read-only (get-subscription (subscriber principal))
+  (map-get? recurring-subscriptions { subscriber: subscriber })
+)
+
+(define-read-only (is-subscription-due (subscriber principal))
+  (match (map-get? recurring-subscriptions { subscriber: subscriber })
+    subscription
+    (and
+      (get active subscription)
+      (>= stacks-block-height (get next-execution subscription))
+    )
+    false
+  )
+)
+
+(define-read-only (get-blocks-until-next-execution (subscriber principal))
+  (match (map-get? recurring-subscriptions { subscriber: subscriber })
+    subscription
+    (if (>= stacks-block-height (get next-execution subscription))
+      u0
+      (- (get next-execution subscription) stacks-block-height)
+    )
+    u0
   )
 )
