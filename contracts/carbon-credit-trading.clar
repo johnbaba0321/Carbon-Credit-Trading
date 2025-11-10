@@ -43,6 +43,11 @@
   { authorized: bool }
 )
 
+(define-map project-settings
+  { project-id: uint }
+  { paused: bool }
+)
+
 (define-map user-portfolios
   { user: principal }
   {
@@ -181,12 +186,14 @@
   (match (map-get? carbon-projects { project-id: project-id })
     project-data
     (let (
+      (is-paused (match (map-get? project-settings { project-id: project-id }) settings (get paused settings) false))
       (total-cost (* amount (get price-per-credit project-data)))
       (platform-fee (/ (* total-cost (var-get platform-fee-rate)) u10000))
       (seller-amount (- total-cost platform-fee))
       (tx-id (var-get next-tx-id))
     )
       (asserts! (get verified project-data) err-not-verified)
+      (asserts! (not is-paused) err-unauthorized)
       (asserts! (> amount u0) err-invalid-amount)
       (asserts! (>= (get available-credits project-data) amount) err-insufficient-balance)
       
@@ -218,6 +225,25 @@
       (ok tx-id)
     )
     err-not-found
+  )
+)
+
+(define-public (set-project-paused (project-id uint) (paused bool))
+  (match (map-get? carbon-projects { project-id: project-id })
+    project-data
+    (begin
+      (asserts! (is-eq tx-sender (get owner project-data)) err-unauthorized)
+      (map-set project-settings { project-id: project-id } { paused: paused })
+      (ok paused)
+    )
+    err-not-found
+  )
+)
+
+(define-read-only (is-project-paused (project-id uint))
+  (match (map-get? project-settings { project-id: project-id })
+    settings (get paused settings)
+    false
   )
 )
 
